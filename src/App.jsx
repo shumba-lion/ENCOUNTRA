@@ -34,26 +34,31 @@ export default function App() {
   const [interests, setInterests] = useState('');
   const [photo, setPhoto] = useState(null);
   const [photoPreview, setPhotoPreview] = useState('');
+  const [savedPhotoUrl, setSavedPhotoUrl] = useState('');
   const [message, setMessage] = useState('');
   const [loading, setLoading] = useState(false);
+
   const photoInputRef = useRef(null);
+  const screenRequestRef = useRef('automatic');
+  const currentUserIdRef = useRef(null);
 
   const hydrateProfileForm = useCallback((row) => {
     setProfile(row);
     setName(row?.display_name || '');
-    setAge(row?.age ? String(row.age) : '');
+    setAge(row?.age !== null && row?.age !== undefined ? String(row.age) : '');
     setIntent(row?.intent || '');
     setBio(row?.bio || '');
     setLocation(row?.location || '');
     setInterests(Array.isArray(row?.interests) ? row.interests.join(', ') : '');
     setPhoto(null);
     setPhotoPreview('');
+    setSavedPhotoUrl('');
   }, []);
 
   const loadDiscover = useCallback(async (currentUserId) => {
     const { data, error } = await supabase
       .from('profiles')
-      .select('id, display_name, age, intent, bio, avatar_url, location, interests')
+      .select('id, display_name, age, intent, bio, avatar_url, location, interests, created_at')
       .neq('id', currentUserId)
       .order('created_at', { ascending: false })
       .limit(40);
@@ -71,18 +76,19 @@ export default function App() {
         .from(PHOTO_BUCKET)
         .createSignedUrl(member.avatar_url, 3600);
 
-      if (signedError) {
-        return { ...member, photoUrl: '' };
-      }
+      if (signedError) return { ...member, photoUrl: '' };
       return { ...member, photoUrl: signedData?.signedUrl || '' };
     }));
 
     setMembers(withPhotos);
   }, []);
 
-  const loadProfile = useCallback(async (currentUser) => {
+  const loadProfile = useCallback(async (currentUser, openEditor = false) => {
     if (!currentUser) return;
 
+    // Remember the requested destination so a routine auth refresh cannot
+    // accidentally replace the profile editor with the Discover screen.
+    if (openEditor) screenRequestRef.current = 'profile';
     setScreen('loading');
     setMessage('');
 
@@ -95,12 +101,11 @@ export default function App() {
     if (error) {
       setMessage(`Could not load your profile: ${error.message}`);
       setScreen('profile');
+      screenRequestRef.current = 'profile';
       return;
     }
 
     if (!data) {
-      // The signup trigger normally creates this row. If it is missing,
-      // the profile editor will explain the database permission/error on save.
       const metadata = currentUser.user_metadata || {};
       const emptyProfile = {
         id: currentUser.id,
@@ -115,10 +120,18 @@ export default function App() {
       hydrateProfileForm(emptyProfile);
       setMessage('Let’s finish setting up your member profile.');
       setScreen('profile');
+      screenRequestRef.current = 'profile';
       return;
     }
 
     hydrateProfileForm(data);
+
+    if (data.avatar_url) {
+      const { data: signedData } = await supabase.storage
+        .from(PHOTO_BUCKET)
+        .createSignedUrl(data.avatar_url, 3600);
+      setSavedPhotoUrl(signedData?.signedUrl || '');
+    }
 
     const isComplete = Boolean(
       data.display_name?.trim() &&
@@ -127,10 +140,14 @@ export default function App() {
       data.location?.trim()
     );
 
-    if (isComplete) {
+    const shouldOpenEditor = openEditor || screenRequestRef.current === 'profile';
+
+    if (isComplete && !shouldOpenEditor) {
+      screenRequestRef.current = 'discover';
       setScreen('discover');
       await loadDiscover(currentUser.id);
     } else {
+      screenRequestRef.current = 'profile';
       setScreen('profile');
     }
   }, [hydrateProfileForm, loadDiscover]);
@@ -138,11 +155,21 @@ export default function App() {
   useEffect(() => {
     let active = true;
 
-    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
       if (!active) return;
       const nextUser = session?.user || null;
-      setUser(nextUser);
-      if (!nextUser) {
+      const nextId = nextUser?.id || null;
+
+      // Ignore token refreshes and other auth events for the same account.
+      // Updating user with a refreshed session object would rerun the profile
+      // loader and could override the screen the member is currently viewing.
+      if (nextId !== currentUserIdRef.current) {
+        currentUserIdRef.current = nextId;
+        setUser(nextUser);
+      }
+
+      if (!nextUser && event === 'SIGNED_OUT') {
+        screenRequestRef.current = 'automatic';
         setProfile(null);
         setMembers([]);
         setScreen('auth');
@@ -154,6 +181,7 @@ export default function App() {
       if (!active) return;
       if (error) setMessage(error.message);
       const sessionUser = data?.session?.user || null;
+      currentUserIdRef.current = sessionUser?.id || null;
       setUser(sessionUser);
       setAuthReady(true);
       if (!sessionUser) setScreen('auth');
@@ -172,7 +200,8 @@ export default function App() {
 
   useEffect(() => {
     if (authReady && user) {
-      loadProfile(user);
+      screenRequestRef.current = 'automatic';
+      loadProfile(user, false);
     }
   }, [authReady, user, loadProfile]);
 
@@ -319,8 +348,6 @@ export default function App() {
         avatar_url: avatarPath
       };
 
-      // The existing signup trigger creates the profile row. Updating avoids
-      // requiring a broad INSERT policy on the profiles table.
       const { data, error } = await supabase
         .from('profiles')
         .update(updatePayload)
@@ -330,10 +357,17 @@ export default function App() {
 
       if (error) throw error;
       if (!data) {
-        throw new Error('No profile row was updated. Check that the signup trigger created your profile and that your account can update its own row.');
+        throw new Error('No profile row was updated. Check that your signup trigger created your profile and that your account can update its own row.');
       }
 
       hydrateProfileForm(data);
+      if (data.avatar_url) {
+        const { data: signedData } = await supabase.storage
+          .from(PHOTO_BUCKET)
+          .createSignedUrl(data.avatar_url, 3600);
+        setSavedPhotoUrl(signedData?.signedUrl || '');
+      }
+      screenRequestRef.current = 'discover';
       setScreen('discover');
       setMessage('Your profile is saved. Welcome to Discover!');
       await loadDiscover(user.id);
@@ -352,7 +386,16 @@ export default function App() {
   }
 
   async function openMyProfile() {
-    if (user) await loadProfile(user);
+    if (!user || loading) return;
+    screenRequestRef.current = 'profile';
+    await loadProfile(user, true);
+  }
+
+  async function refreshMembers() {
+    if (!user) return;
+    setLoading(true);
+    await loadDiscover(user.id);
+    setLoading(false);
   }
 
   if (!authReady || screen === 'loading') {
@@ -452,7 +495,7 @@ export default function App() {
 
         <section className="profile-panel">
           <p className="eyebrow">YOUR FIRST IMPRESSION</p>
-          <h1 className="section-title">Complete your profile</h1>
+          <h1 className="section-title">{profile ? 'Edit your profile' : 'Complete your profile'}</h1>
           <p className="section-copy">A little about you helps people get to know the real you.</p>
 
           <form className="profile-form" onSubmit={saveProfile}>
@@ -460,7 +503,9 @@ export default function App() {
               <button className="photo-circle" type="button" onClick={() => photoInputRef.current?.click()} aria-label="Choose a profile photo">
                 {photoPreview
                   ? <img src={photoPreview} alt="Selected profile preview" />
-                  : <span>{profile?.avatar_url ? 'Photo saved' : '＋'}</span>}
+                  : savedPhotoUrl
+                    ? <img src={savedPhotoUrl} alt="Your saved profile" />
+                    : <span>{profile?.avatar_url ? 'Photo saved' : '＋'}</span>}
               </button>
               <div className="photo-copy">
                 <strong>Profile photo</strong>
@@ -483,6 +528,7 @@ export default function App() {
             <div className="field-group"><label htmlFor="profile-location">City or town</label><input id="profile-location" placeholder="e.g. Harare" value={location} onChange={(event) => setLocation(event.target.value)} maxLength={80} required /></div>
             <div className="field-group"><label htmlFor="profile-interests">Interests</label><input id="profile-interests" placeholder="Music, reading, travel…" value={interests} onChange={(event) => setInterests(event.target.value)} /><span className="field-hint">Separate interests with commas.</span></div>
             <button className="primary-button" type="submit" disabled={loading}>{loading ? 'Saving profile…' : 'Save and discover'} <span aria-hidden="true">→</span></button>
+            {profile && <button className="outline-button" type="button" onClick={() => { screenRequestRef.current = 'discover'; setScreen('discover'); }} disabled={loading}>Back to Discover</button>}
           </form>
 
           {message && <p className="form-message" role="status" aria-live="polite">{message}</p>}
@@ -504,7 +550,7 @@ export default function App() {
       <section className="discover-content">
         <div className="discover-heading">
           <div><p className="eyebrow">A NEW CONNECTION AWAITS</p><h1 className="section-title">Discover</h1><p className="section-copy">Meet people and see where a conversation leads.</p></div>
-          <button className="outline-button" type="button" onClick={openMyProfile}>Edit profile</button>
+          <button className="outline-button" type="button" onClick={openMyProfile} disabled={loading}>Edit profile</button>
         </div>
 
         {message && <p className="form-message" role="status">{message}</p>}
@@ -514,7 +560,7 @@ export default function App() {
             <div className="empty-icon">♡</div>
             <h2>You're among the first</h2>
             <p>There are no other member profiles to show yet. Invite people to join ENCOUNTRA and check back soon.</p>
-            <button className="outline-button" type="button" onClick={() => loadDiscover(user.id)}>Refresh members</button>
+            <button className="outline-button" type="button" onClick={refreshMembers} disabled={loading}>{loading ? 'Refreshing…' : 'Refresh members'}</button>
           </div>
         ) : (
           <div className="member-grid">
@@ -538,7 +584,7 @@ export default function App() {
 
       <nav className="bottom-nav" aria-label="Main navigation">
         <button className="nav-active" type="button" aria-current="page">Discover</button>
-        <button type="button" onClick={openMyProfile}>Profile</button>
+        <button type="button" onClick={openMyProfile} disabled={loading}>Profile</button>
       </nav>
     </main>
   );
