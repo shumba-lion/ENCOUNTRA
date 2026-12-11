@@ -18,11 +18,22 @@ const PROFILE_FIELDS =
 const MESSAGE_FIELDS =
   'id, match_id, sender_id, content, created_at, read_at';
 
+const LOCATION_FIELDS =
+  'match_id, user_id, latitude, longitude, expires_at, updated_at';
+
 function errorText(error, fallback = 'Something went wrong. Please try again.') {
   return error?.message || fallback;
 }
 
 function formatMessageTime(value) {
+  if (!value) return '';
+  return new Date(value).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+}
+
+function formatLocationExpiry(value) {
   if (!value) return '';
   return new Date(value).toLocaleTimeString([], {
     hour: '2-digit',
@@ -96,6 +107,13 @@ export default function App() {
   const [sendingMessage, setSendingMessage] = useState(false);
   const [chatError, setChatError] = useState('');
 
+  // LIVE LOCATION STATE
+  const [sharedLocations, setSharedLocations] = useState([]);
+  const [locationDuration, setLocationDuration] = useState(15);
+  const [locationBusy, setLocationBusy] = useState(false);
+  const [locationError, setLocationError] = useState('');
+  const [locationStatus, setLocationStatus] = useState('');
+
   const photoInputRef = useRef(null);
   const screenRequestRef = useRef('automatic');
   const currentUserIdRef = useRef(null);
@@ -103,6 +121,11 @@ export default function App() {
   const messageEndRef = useRef(null);
   const chatChannelRef = useRef(null);
   const activeMatchIdRef = useRef(null);
+
+  // LIVE LOCATION REFS
+  const locationWatchRef = useRef(null);
+  const locationExpiryRef = useRef(null);
+  const lastLocationUpdateRef = useRef(0);
 
   // --------------------------------------------------
   // PROFILE HELPERS
@@ -199,8 +222,6 @@ export default function App() {
         [matchId]: 0
       }));
 
-      // Refresh the actual message rows. This makes the read state
-      // visible even if a realtime UPDATE event is delayed.
       const { data, error: fetchError } = await supabase
         .from('messages')
         .select(MESSAGE_FIELDS)
@@ -241,6 +262,276 @@ export default function App() {
       return false;
     }
   }, [loadUnreadCounts]);
+
+  // --------------------------------------------------
+  // LIVE LOCATION HELPERS
+  // --------------------------------------------------
+
+  function clearLocationTracking() {
+    if (locationWatchRef.current !== null) {
+      navigator.geolocation?.clearWatch(locationWatchRef.current);
+      locationWatchRef.current = null;
+    }
+
+    if (locationExpiryRef.current) {
+      clearTimeout(locationExpiryRef.current);
+      locationExpiryRef.current = null;
+    }
+  }
+
+  async function saveLocationUpdate(matchId, userId, latitude, longitude, expiresAt) {
+    const { error } = await supabase
+      .from('live_locations')
+      .upsert(
+        {
+          match_id: matchId,
+          user_id: userId,
+          latitude,
+          longitude,
+          expires_at: expiresAt,
+          updated_at: new Date().toISOString()
+        },
+        {
+          onConflict: 'match_id,user_id'
+        }
+      );
+
+    if (error) throw error;
+  }
+
+  async function loadSharedLocations(matchId) {
+    if (!matchId) {
+      setSharedLocations([]);
+      return;
+    }
+
+    try {
+      const { data, error } = await supabase
+        .from('live_locations')
+        .select(LOCATION_FIELDS)
+        .eq('match_id', matchId)
+        .gt('expires_at', new Date().toISOString());
+
+      if (error) throw error;
+
+      if (activeMatchIdRef.current === matchId) {
+        setSharedLocations(data || []);
+      }
+    } catch (error) {
+      console.error('Load shared locations error:', error);
+
+      if (activeMatchIdRef.current === matchId) {
+        setLocationError(
+          `Could not load shared locations: ${errorText(error)}`
+        );
+      }
+    }
+  }
+
+  async function startLocationSharing(minutes) {
+    if (!user?.id || !activeMatch?.id || locationBusy) return;
+
+    if (!navigator.geolocation) {
+      setLocationError('Your browser does not support location sharing.');
+      return;
+    }
+
+    if (!window.isSecureContext) {
+      setLocationError('Location sharing requires a secure HTTPS connection.');
+      return;
+    }
+
+    setLocationBusy(true);
+    setLocationError('');
+    setLocationStatus('Requesting your location permission…');
+
+    try {
+      const position = await new Promise((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(
+          resolve,
+          reject,
+          {
+            enableHighAccuracy: true,
+            timeout: 20000,
+            maximumAge: 0
+          }
+        );
+      });
+
+      const matchId = activeMatch.id;
+      const userId = user.id;
+      const expiresAt = new Date(
+        Date.now() + minutes * 60 * 1000
+      ).toISOString();
+
+      await saveLocationUpdate(
+        matchId,
+        userId,
+        position.coords.latitude,
+        position.coords.longitude,
+        expiresAt
+      );
+
+      setLocationStatus(
+        `Your location is being shared until ${formatLocationExpiry(expiresAt)}.`
+      );
+
+      await loadSharedLocations(matchId);
+
+      clearLocationTracking();
+
+      // Update location when the device reports a meaningful movement.
+      locationWatchRef.current = navigator.geolocation.watchPosition(
+        async nextPosition => {
+          if (activeMatchIdRef.current !== matchId) return;
+
+          // Avoid excessive database writes.
+          const now = Date.now();
+          if (now - lastLocationUpdateRef.current < 5000) return;
+          lastLocationUpdateRef.current = now;
+
+          try {
+            await saveLocationUpdate(
+              matchId,
+              userId,
+              nextPosition.coords.latitude,
+              nextPosition.coords.longitude,
+              expiresAt
+            );
+          } catch (error) {
+            console.error('Live location update error:', error);
+            setLocationError(
+              `Location update failed: ${errorText(error)}`
+            );
+          }
+        },
+        error => {
+          console.error('Location tracking error:', error);
+          setLocationError(
+            'Your location could not be updated. Check your device location permission.'
+          );
+        },
+        {
+          enableHighAccuracy: true,
+          maximumAge: 5000,
+          timeout: 20000
+        }
+      );
+
+      locationExpiryRef.current = setTimeout(() => {
+        stopLocationSharing(matchId, userId);
+      }, minutes * 60 * 1000);
+    } catch (error) {
+      console.error('Start location sharing error:', error);
+
+      let explanation = errorText(error);
+
+      if (error?.code === 1) {
+        explanation = 'Location permission was denied. Allow location access in your browser settings to share.';
+      } else if (error?.code === 2) {
+        explanation = 'Your device could not determine your location. Check that location services are enabled.';
+      } else if (error?.code === 3) {
+        explanation = 'Location request timed out. Please try again.';
+      }
+
+      setLocationError(explanation);
+      setLocationStatus('');
+    } finally {
+      setLocationBusy(false);
+    }
+  }
+
+  async function stopLocationSharing(matchId = activeMatch?.id, userId = user?.id) {
+    clearLocationTracking();
+
+    if (!matchId || !userId) {
+      setLocationStatus('');
+      return;
+    }
+
+    setLocationBusy(true);
+    setLocationError('');
+
+    try {
+      const { error } = await supabase
+        .from('live_locations')
+        .delete()
+        .eq('match_id', matchId)
+        .eq('user_id', userId);
+
+      if (error) throw error;
+
+      setSharedLocations(current =>
+        current.filter(row =>
+          !(row.match_id === matchId && row.user_id === userId)
+        )
+      );
+
+      setLocationStatus('You stopped sharing your location.');
+    } catch (error) {
+      console.error('Stop location sharing error:', error);
+      setLocationError(
+        `Could not stop location sharing: ${errorText(error)}`
+      );
+    } finally {
+      setLocationBusy(false);
+    }
+  }
+
+  // Load location rows and listen for changes in the active conversation.
+  useEffect(() => {
+    if (!activeMatch?.id || !user?.id) {
+      setSharedLocations([]);
+      setLocationError('');
+      setLocationStatus('');
+      return;
+    }
+
+    const matchId = activeMatch.id;
+
+    loadSharedLocations(matchId);
+
+    const channel = supabase
+      .channel(`encountra-location-${matchId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'live_locations',
+          filter: `match_id=eq.${matchId}`
+        },
+        () => {
+          loadSharedLocations(matchId);
+        }
+      )
+      .subscribe(status => {
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          setLocationError(
+            'Live location connection interrupted. Check your internet connection.'
+          );
+        }
+      });
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [activeMatch?.id, user?.id]);
+
+  // Stop the local GPS watch if the component is removed.
+  useEffect(() => {
+    return () => {
+      clearLocationTracking();
+    };
+  }, []);
+
+  const mySharedLocation = sharedLocations.find(
+    row => row.user_id === user?.id
+  );
+
+  const partnerLocation = sharedLocations.find(
+    row => row.user_id === activeMatch?.member?.id
+  );
 
   // --------------------------------------------------
   // DISCOVER
@@ -496,6 +787,7 @@ export default function App() {
         }
 
         if (!nextUser && event === 'SIGNED_OUT') {
+          clearLocationTracking();
           screenRequestRef.current = 'automatic';
           setProfile(null);
           setMembers([]);
@@ -505,6 +797,7 @@ export default function App() {
           setActiveMatch(null);
           activeMatchIdRef.current = null;
           setChatMessages([]);
+          setSharedLocations([]);
           setScreen('auth');
           setMessage('');
         }
@@ -657,9 +950,6 @@ export default function App() {
             );
           }
 
-          // Re-fetch the message rows to ensure read_at is current.
-          // This is useful when the realtime update contains only
-          // partial row data.
           try {
             const { data, error } = await supabase
               .from('messages')
@@ -703,8 +993,6 @@ export default function App() {
 
         setChatMessages(data || []);
 
-        // Opening the conversation marks messages from the other
-        // person as read.
         await markConversationRead(matchId, userId);
       } catch (error) {
         if (!cancelled) {
@@ -740,6 +1028,10 @@ export default function App() {
   async function openChat(match) {
     if (!match?.id || !match.member) return;
 
+    if (activeMatch?.id && activeMatch.id !== match.id && user?.id) {
+      await stopLocationSharing(activeMatch.id, user.id);
+    }
+
     setActiveMatch(match);
     activeMatchIdRef.current = match.id;
     setChatDraft('');
@@ -752,11 +1044,19 @@ export default function App() {
   }
 
   function closeChat() {
+    if (activeMatch?.id && user?.id) {
+      stopLocationSharing(activeMatch.id, user.id);
+    }
+
+    clearLocationTracking();
     activeMatchIdRef.current = null;
     setActiveMatch(null);
     setChatMessages([]);
     setChatDraft('');
     setChatError('');
+    setSharedLocations([]);
+    setLocationError('');
+    setLocationStatus('');
   }
 
   // --------------------------------------------------
@@ -1084,6 +1384,12 @@ export default function App() {
     setLoading(true);
 
     try {
+      if (activeMatch?.id && user?.id) {
+        await stopLocationSharing(activeMatch.id, user.id);
+      }
+
+      clearLocationTracking();
+
       const { error } = await supabase.auth.signOut();
       if (error) throw error;
 
@@ -1097,6 +1403,7 @@ export default function App() {
       setUnreadCounts({});
       setActiveMatch(null);
       setChatMessages([]);
+      setSharedLocations([]);
       setScreen('auth');
       setMessage('');
       screenRequestRef.current = 'automatic';
@@ -1109,6 +1416,7 @@ export default function App() {
 
   async function openMyProfile() {
     if (!user || loading) return;
+    closeChat();
     screenRequestRef.current = 'profile';
     await loadProfile(user, true);
   }
@@ -1145,6 +1453,57 @@ export default function App() {
     (total, count) => total + (Number(count) || 0),
     0
   );
+
+  // --------------------------------------------------
+  // LOCATION MAP
+  // --------------------------------------------------
+
+  function LocationMap({ location: sharedLocation }) {
+    if (!sharedLocation) return null;
+
+    const lat = Number(sharedLocation.latitude);
+    const lon = Number(sharedLocation.longitude);
+
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+
+    const delta = 0.01;
+    const bbox = [
+      lon - delta,
+      lat - delta,
+      lon + delta,
+      lat + delta
+    ].join('%2C');
+
+    const mapUrl =
+      `https://www.openstreetmap.org/export/embed.html?bbox=${bbox}` +
+      `&layer=mapnik&marker=${lat}%2C${lon}`;
+
+    return (
+      <div className="shared-location-map">
+        <iframe
+          title="Shared live location"
+          src={mapUrl}
+          width="100%"
+          height="240"
+          style={{
+            border: 0,
+            borderRadius: '14px',
+            display: 'block'
+          }}
+          loading="lazy"
+          referrerPolicy="no-referrer-when-downgrade"
+        />
+        <a
+          href={`https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=16/${lat}/${lon}`}
+          target="_blank"
+          rel="noreferrer"
+          className="text-button"
+        >
+          Open larger map ↗
+        </a>
+      </div>
+    );
+  }
 
   // --------------------------------------------------
   // LOADING SCREEN
@@ -1561,6 +1920,111 @@ export default function App() {
                 </div>
               </div>
             </header>
+
+            {/* PRIVATE LIVE LOCATION PANEL */}
+            <section
+              className="location-panel"
+              style={{
+                margin: '14px 0',
+                padding: '16px',
+                borderRadius: '16px',
+                border: '1px solid rgba(232, 93, 145, 0.25)',
+                background: 'rgba(232, 93, 145, 0.06)'
+              }}
+            >
+              <div style={{ marginBottom: '12px' }}>
+                <strong style={{ display: 'block', marginBottom: '5px' }}>
+                  <span aria-hidden="true">📍 </span>Live location
+                </strong>
+                <p className="field-hint" style={{ margin: 0 }}>
+                  Share your location privately with this match. Sharing is optional and expires automatically.
+                </p>
+              </div>
+
+              {!mySharedLocation ? (
+                <div>
+                  <label
+                    htmlFor="location-duration"
+                    style={{ display: 'block', marginBottom: '7px' }}
+                  >
+                    Sharing duration
+                  </label>
+
+                  <select
+                    id="location-duration"
+                    value={locationDuration}
+                    onChange={event => setLocationDuration(Number(event.target.value))}
+                    disabled={locationBusy}
+                    style={{
+                      width: '100%',
+                      marginBottom: '10px'
+                    }}
+                  >
+                    <option value={15}>15 minutes</option>
+                    <option value={60}>1 hour</option>
+                    <option value={480}>8 hours</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    className="primary-button"
+                    style={{ width: '100%' }}
+                    onClick={() => startLocationSharing(locationDuration)}
+                    disabled={locationBusy}
+                  >
+                    {locationBusy ? 'Please wait…' : 'Share my live location'}
+                  </button>
+                </div>
+              ) : (
+                <div>
+                  <p style={{ margin: '0 0 8px', color: '#e85d91', fontWeight: 700 }}>
+                    <span aria-hidden="true">● </span>Your location is being shared
+                  </p>
+                  <p className="field-hint">
+                    Sharing ends at {formatLocationExpiry(mySharedLocation.expires_at)}.
+                  </p>
+                  <button
+                    type="button"
+                    className="outline-button"
+                    style={{ width: '100%' }}
+                    onClick={() => stopLocationSharing()}
+                    disabled={locationBusy}
+                  >
+                    {locationBusy ? 'Stopping…' : 'Stop sharing location'}
+                  </button>
+                </div>
+              )}
+
+              {locationStatus && (
+                <p className="field-hint" role="status" style={{ marginTop: '10px' }}>
+                  {locationStatus}
+                </p>
+              )}
+
+              {locationError && (
+                <p className="chat-error" role="alert" style={{ marginTop: '10px' }}>
+                  {locationError}
+                </p>
+              )}
+
+              <div style={{ marginTop: '14px' }}>
+                {partnerLocation ? (
+                  <>
+                    <p style={{ fontWeight: 700, marginBottom: '8px' }}>
+                      {activeMatch.member.display_name || 'Your match'} is sharing their location
+                    </p>
+                    <LocationMap location={partnerLocation} />
+                    <p className="field-hint" style={{ marginTop: '8px' }}>
+                      Last updated: {formatMessageTime(partnerLocation.updated_at)} · Expires at {formatLocationExpiry(partnerLocation.expires_at)}
+                    </p>
+                  </>
+                ) : (
+                  <p className="field-hint" style={{ margin: 0 }}>
+                    Your match is not currently sharing their location.
+                  </p>
+                )}
+              </div>
+            </section>
 
             <div className="chat-messages" aria-live="polite">
               {chatLoading && (
