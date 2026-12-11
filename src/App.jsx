@@ -15,6 +15,9 @@ const INTENT_OPTIONS = [
 const PROFILE_FIELDS =
   'id, display_name, age, intent, bio, avatar_url, location, interests';
 
+const MESSAGE_FIELDS =
+  'id, match_id, sender_id, content, created_at, read_at';
+
 function errorText(error, fallback = 'Something went wrong. Please try again.') {
   return error?.message || fallback;
 }
@@ -25,6 +28,33 @@ function formatMessageTime(value) {
     hour: '2-digit',
     minute: '2-digit'
   });
+}
+
+function UnreadBadge({ count }) {
+  if (!count) return null;
+
+  return (
+    <span
+      className="unread-badge"
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        minWidth: '20px',
+        height: '20px',
+        padding: '0 6px',
+        marginLeft: '7px',
+        borderRadius: '20px',
+        background: '#e85d91',
+        color: '#fff',
+        fontSize: '11px',
+        fontWeight: 700,
+        lineHeight: 1
+      }}
+    >
+      {count > 99 ? '99+' : count}
+    </span>
+  );
 }
 
 export default function App() {
@@ -72,6 +102,7 @@ export default function App() {
   const likingLockRef = useRef(false);
   const messageEndRef = useRef(null);
   const chatChannelRef = useRef(null);
+  const activeMatchIdRef = useRef(null);
 
   // --------------------------------------------------
   // PROFILE HELPERS
@@ -115,7 +146,7 @@ export default function App() {
   }, []);
 
   // --------------------------------------------------
-  // UNREAD MESSAGE COUNTS
+  // UNREAD COUNTS
   // --------------------------------------------------
 
   const loadUnreadCounts = useCallback(async (userId) => {
@@ -132,7 +163,6 @@ export default function App() {
         .neq('sender_id', userId);
 
       if (error) throw error;
-
       if (currentUserIdRef.current !== userId) return;
 
       const counts = {};
@@ -149,8 +179,12 @@ export default function App() {
     }
   }, []);
 
+  // --------------------------------------------------
+  // MARK CONVERSATION READ
+  // --------------------------------------------------
+
   const markConversationRead = useCallback(async (matchId, userId) => {
-    if (!matchId || !userId) return;
+    if (!matchId || !userId) return false;
 
     try {
       const { error } = await supabase.rpc(
@@ -165,9 +199,46 @@ export default function App() {
         [matchId]: 0
       }));
 
+      // Refresh the actual message rows. This makes the read state
+      // visible even if a realtime UPDATE event is delayed.
+      const { data, error: fetchError } = await supabase
+        .from('messages')
+        .select(MESSAGE_FIELDS)
+        .eq('match_id', matchId)
+        .order('created_at', { ascending: true })
+        .limit(200);
+
+      if (fetchError) throw fetchError;
+
+      if (activeMatchIdRef.current === matchId) {
+        setChatMessages(current => {
+          const updated = new Map(current.map(item => [item.id, item]));
+
+          (data || []).forEach(item => {
+            updated.set(item.id, {
+              ...updated.get(item.id),
+              ...item
+            });
+          });
+
+          return [...updated.values()].sort(
+            (a, b) => new Date(a.created_at) - new Date(b.created_at)
+          );
+        });
+      }
+
       await loadUnreadCounts(userId);
+      return true;
     } catch (error) {
       console.error('Mark messages read error:', error);
+
+      if (activeMatchIdRef.current === matchId) {
+        setChatError(
+          `Could not update read receipts: ${errorText(error)}`
+        );
+      }
+
+      return false;
     }
   }, [loadUnreadCounts]);
 
@@ -198,6 +269,7 @@ export default function App() {
       }
     } catch (error) {
       console.error('Discover error:', error);
+
       if (currentUserIdRef.current === userId) {
         setMembers([]);
         setMessage(`Could not load members: ${errorText(error)}`);
@@ -264,7 +336,8 @@ export default function App() {
 
       const otherIds = [
         ...new Set(
-          rows.map(row => row.user_a === userId ? row.user_b : row.user_a)
+          rows
+            .map(row => row.user_a === userId ? row.user_b : row.user_a)
             .filter(Boolean)
         )
       ];
@@ -294,6 +367,7 @@ export default function App() {
       }
     } catch (error) {
       console.error('Matches error:', error);
+
       if (currentUserIdRef.current === userId) {
         setMatches([]);
         setMessage(`Could not load matches: ${errorText(error)}`);
@@ -429,6 +503,7 @@ export default function App() {
           setMatches([]);
           setUnreadCounts({});
           setActiveMatch(null);
+          activeMatchIdRef.current = null;
           setChatMessages([]);
           setScreen('auth');
           setMessage('');
@@ -510,11 +585,12 @@ export default function App() {
   }, [user?.id, loadUnreadCounts]);
 
   // --------------------------------------------------
-  // REAL-TIME CHAT WITH READ RECEIPTS
+  // REAL-TIME CHAT AND READ RECEIPTS
   // --------------------------------------------------
 
   useEffect(() => {
     if (!activeMatch?.id || !user?.id) {
+      activeMatchIdRef.current = null;
       setChatMessages([]);
       setChatLoading(false);
       setChatError('');
@@ -525,6 +601,8 @@ export default function App() {
     const matchId = activeMatch.id;
     const userId = user.id;
 
+    activeMatchIdRef.current = matchId;
+
     setChatMessages([]);
     setChatLoading(true);
     setChatError('');
@@ -534,47 +612,77 @@ export default function App() {
       .on(
         'postgres_changes',
         {
-          event: '*',
+          event: 'INSERT',
           schema: 'public',
           table: 'messages',
           filter: `match_id=eq.${matchId}`
         },
         payload => {
           const incoming = payload.new;
-
           if (!incoming?.id) return;
 
-          if (payload.eventType === 'INSERT') {
-            setChatMessages(current => {
-              if (current.some(item => item.id === incoming.id)) {
-                return current;
-              }
-
-              return [...current, incoming].sort(
-                (a, b) => new Date(a.created_at) - new Date(b.created_at)
-              );
-            });
-
-            if (incoming.sender_id !== userId) {
-              markConversationRead(matchId, userId);
+          setChatMessages(current => {
+            if (current.some(item => item.id === incoming.id)) {
+              return current;
             }
-          }
 
-          if (payload.eventType === 'UPDATE') {
+            return [...current, incoming].sort(
+              (a, b) => new Date(a.created_at) - new Date(b.created_at)
+            );
+          });
+
+          if (incoming.sender_id !== userId) {
+            markConversationRead(matchId, userId);
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'messages',
+          filter: `match_id=eq.${matchId}`
+        },
+        async payload => {
+          const updated = payload.new;
+
+          if (updated?.id) {
             setChatMessages(current =>
               current.map(item =>
-                item.id === incoming.id
-                  ? { ...item, ...incoming }
+                item.id === updated.id
+                  ? { ...item, ...updated }
                   : item
               )
             );
+          }
+
+          // Re-fetch the message rows to ensure read_at is current.
+          // This is useful when the realtime update contains only
+          // partial row data.
+          try {
+            const { data, error } = await supabase
+              .from('messages')
+              .select(MESSAGE_FIELDS)
+              .eq('match_id', matchId)
+              .order('created_at', { ascending: true })
+              .limit(200);
+
+            if (error) throw error;
+            if (cancelled || activeMatchIdRef.current !== matchId) return;
+
+            setChatMessages(data || []);
+          } catch (error) {
+            console.error('Read receipt refresh error:', error);
           }
         }
       )
       .subscribe(status => {
         if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
           if (!cancelled) {
-            setChatError('Live connection interrupted. Check your connection.');
+            setChatError(
+              'Live connection interrupted. Check your internet connection.'
+            );
           }
         }
       });
@@ -585,7 +693,7 @@ export default function App() {
       try {
         const { data, error } = await supabase
           .from('messages')
-          .select('id, match_id, sender_id, content, created_at, read_at')
+          .select(MESSAGE_FIELDS)
           .eq('match_id', matchId)
           .order('created_at', { ascending: true })
           .limit(200);
@@ -593,18 +701,10 @@ export default function App() {
         if (error) throw error;
         if (cancelled) return;
 
-        setChatMessages(current => {
-          const combined = new Map();
+        setChatMessages(data || []);
 
-          (data || []).forEach(item => combined.set(item.id, item));
-          current.forEach(item => combined.set(item.id, item));
-
-          return [...combined.values()].sort(
-            (a, b) => new Date(a.created_at) - new Date(b.created_at)
-          );
-        });
-
-        // Mark messages from the other person as read.
+        // Opening the conversation marks messages from the other
+        // person as read.
         await markConversationRead(matchId, userId);
       } catch (error) {
         if (!cancelled) {
@@ -633,10 +733,15 @@ export default function App() {
     messageEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [chatMessages]);
 
+  // --------------------------------------------------
+  // OPEN AND CLOSE CHAT
+  // --------------------------------------------------
+
   async function openChat(match) {
     if (!match?.id || !match.member) return;
 
     setActiveMatch(match);
+    activeMatchIdRef.current = match.id;
     setChatDraft('');
     setChatError('');
     setChatMessages([]);
@@ -647,11 +752,16 @@ export default function App() {
   }
 
   function closeChat() {
+    activeMatchIdRef.current = null;
     setActiveMatch(null);
     setChatMessages([]);
     setChatDraft('');
     setChatError('');
   }
+
+  // --------------------------------------------------
+  // SEND MESSAGE
+  // --------------------------------------------------
 
   async function sendChatMessage(event) {
     event.preventDefault();
@@ -676,7 +786,7 @@ export default function App() {
           sender_id: user.id,
           content
         })
-        .select('id, match_id, sender_id, content, created_at, read_at')
+        .select(MESSAGE_FIELDS)
         .single();
 
       if (error) throw error;
@@ -978,6 +1088,7 @@ export default function App() {
       if (error) throw error;
 
       currentUserIdRef.current = null;
+      activeMatchIdRef.current = null;
       setUser(null);
       setProfile(null);
       setMembers([]);
@@ -1004,7 +1115,9 @@ export default function App() {
 
   async function refreshAll() {
     if (!user || loading) return;
+
     setLoading(true);
+
     try {
       await refreshMemberData(user.id);
     } finally {
@@ -1032,33 +1145,6 @@ export default function App() {
     (total, count) => total + (Number(count) || 0),
     0
   );
-
-  function UnreadBadge({ count }) {
-    if (!count) return null;
-
-    return (
-      <span
-        className="unread-badge"
-        style={{
-          display: 'inline-flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          minWidth: '20px',
-          height: '20px',
-          padding: '0 6px',
-          marginLeft: '7px',
-          borderRadius: '20px',
-          background: '#e85d91',
-          color: '#fff',
-          fontSize: '11px',
-          fontWeight: 700,
-          lineHeight: 1
-        }}
-      >
-        {count > 99 ? '99+' : count}
-      </span>
-    );
-  }
 
   // --------------------------------------------------
   // LOADING SCREEN
@@ -1160,7 +1246,9 @@ export default function App() {
                     <option value="">Choose your intention</option>
                     {INTENT_OPTIONS.map(option => (
                       <option key={option} value={option}>
-                        {option === 'Long-term relationship' ? 'A long-term relationship' : option}
+                        {option === 'Long-term relationship'
+                          ? 'A long-term relationship'
+                          : option}
                       </option>
                     ))}
                   </select>
@@ -1216,12 +1304,20 @@ export default function App() {
             )}
 
             <button className="primary-button" type="submit" disabled={loading}>
-              {loading ? 'Please wait…' : mode === 'signup' ? 'Create my account' : 'Log in'}
+              {loading
+                ? 'Please wait…'
+                : mode === 'signup'
+                  ? 'Create my account'
+                  : 'Log in'}
               {!loading && <span aria-hidden="true">→</span>}
             </button>
           </form>
 
-          {message && <p className="form-message" role="status" aria-live="polite">{message}</p>}
+          {message && (
+            <p className="form-message" role="status" aria-live="polite">
+              {message}
+            </p>
+          )}
 
           <footer className="card-footer">
             <span className="footer-line" />
@@ -1250,15 +1346,24 @@ export default function App() {
               <div className="app-brand">ENCOUNTRA</div>
             </div>
           </div>
-          <button className="text-button" type="button" onClick={handleLogout} disabled={loading}>
+          <button
+            className="text-button"
+            type="button"
+            onClick={handleLogout}
+            disabled={loading}
+          >
             Log out
           </button>
         </header>
 
         <section className="profile-panel">
           <p className="eyebrow">YOUR FIRST IMPRESSION</p>
-          <h1 className="section-title">{profile ? 'Edit your profile' : 'Complete your profile'}</h1>
-          <p className="section-copy">A little about you helps people get to know the real you.</p>
+          <h1 className="section-title">
+            {profile ? 'Edit your profile' : 'Complete your profile'}
+          </h1>
+          <p className="section-copy">
+            A little about you helps people get to know the real you.
+          </p>
 
           <form className="profile-form" onSubmit={saveProfile}>
             <div className="photo-picker">
@@ -1279,7 +1384,9 @@ export default function App() {
 
               <div className="photo-copy">
                 <strong>Profile photo</strong>
-                <p className="field-hint">Add a clear photo. JPG, PNG or WebP, up to 5 MB.</p>
+                <p className="field-hint">
+                  Add a clear photo. JPG, PNG or WebP, up to 5 MB.
+                </p>
                 <button
                   className="text-button upload-button"
                   type="button"
@@ -1300,7 +1407,13 @@ export default function App() {
 
             <div className="field-group">
               <label htmlFor="profile-name">Display name</label>
-              <input id="profile-name" value={name} onChange={e => setName(e.target.value)} maxLength={60} required />
+              <input
+                id="profile-name"
+                value={name}
+                onChange={e => setName(e.target.value)}
+                maxLength={60}
+                required
+              />
             </div>
 
             <div className="field-group">
@@ -1316,14 +1429,22 @@ export default function App() {
                 onChange={e => setAge(e.target.value)}
                 required
               />
-              <span className="field-hint">ENCOUNTRA is for adults aged 18 and over.</span>
+              <span className="field-hint">
+                ENCOUNTRA is for adults aged 18 and over.
+              </span>
             </div>
 
             <div className="field-group">
               <label htmlFor="profile-intent">Relationship intention</label>
-              <select id="profile-intent" value={intent} onChange={e => setIntent(e.target.value)}>
+              <select
+                id="profile-intent"
+                value={intent}
+                onChange={e => setIntent(e.target.value)}
+              >
                 <option value="">Choose your intention</option>
-                {INTENT_OPTIONS.map(option => <option key={option} value={option}>{option}</option>)}
+                {INTENT_OPTIONS.map(option => (
+                  <option key={option} value={option}>{option}</option>
+                ))}
               </select>
             </div>
 
@@ -1384,7 +1505,11 @@ export default function App() {
             )}
           </form>
 
-          {message && <p className="form-message" role="status" aria-live="polite">{message}</p>}
+          {message && (
+            <p className="form-message" role="status" aria-live="polite">
+              {message}
+            </p>
+          )}
         </section>
       </main>
     );
@@ -1405,7 +1530,12 @@ export default function App() {
               <div className="app-brand">ENCOUNTRA</div>
             </div>
           </div>
-          <button className="text-button" type="button" onClick={handleLogout} disabled={loading}>
+          <button
+            className="text-button"
+            type="button"
+            onClick={handleLogout}
+            disabled={loading}
+          >
             Log out
           </button>
         </header>
@@ -1424,7 +1554,9 @@ export default function App() {
                   <div className="chat-avatar-placeholder">E</div>
                 )}
                 <div>
-                  <strong>{activeMatch.member.display_name || 'ENCOUNTRA member'}</strong>
+                  <strong>
+                    {activeMatch.member.display_name || 'ENCOUNTRA member'}
+                  </strong>
                   <span>Your match</span>
                 </div>
               </div>
@@ -1455,7 +1587,7 @@ export default function App() {
                       <p>{item.content}</p>
                       <time>{formatMessageTime(item.created_at)}</time>
 
-                      {mine && item.read_at && (
+                      {mine && (
                         <small
                           className="read-receipt"
                           style={{
@@ -1467,7 +1599,7 @@ export default function App() {
                             fontWeight: 600
                           }}
                         >
-                          Seen
+                          {item.read_at ? 'Seen' : 'Sent'}
                         </small>
                       )}
                     </div>
@@ -1514,21 +1646,37 @@ export default function App() {
               <div>
                 <p className="eyebrow">KEEP THE CONNECTION GOING</p>
                 <h1 className="section-title">Your chats</h1>
-                <p className="section-copy">Conversations with people you've matched with.</p>
+                <p className="section-copy">
+                  Conversations with people you've matched with.
+                </p>
               </div>
-              <button className="outline-button" type="button" onClick={openChats} disabled={loading}>
+              <button
+                className="outline-button"
+                type="button"
+                onClick={openChats}
+                disabled={loading}
+              >
                 Refresh
               </button>
             </div>
 
-            {message && <p className="form-message" role="status">{message}</p>}
+            {message && (
+              <p className="form-message" role="status">{message}</p>
+            )}
 
             {matches.length === 0 ? (
               <div className="empty-state">
                 <div className="empty-icon">♡</div>
                 <h2>No conversations yet</h2>
-                <p>When you match with someone, you can start a private conversation here.</p>
-                <button className="outline-button" type="button" onClick={openMatches}>
+                <p>
+                  When you match with someone, you can start a private
+                  conversation here.
+                </p>
+                <button
+                  className="outline-button"
+                  type="button"
+                  onClick={openMatches}
+                >
                   View matches
                 </button>
               </div>
@@ -1551,7 +1699,9 @@ export default function App() {
                       )}
 
                       <span className="chat-inbox-copy">
-                        <strong>{match.member.display_name || 'ENCOUNTRA member'}</strong>
+                        <strong>
+                          {match.member.display_name || 'ENCOUNTRA member'}
+                        </strong>
                         <small>{match.member.location || 'Your match'}</small>
                         <span>Open conversation</span>
                       </span>
@@ -1568,7 +1718,14 @@ export default function App() {
         )}
 
         <nav className="bottom-nav" aria-label="Main navigation">
-          <button type="button" onClick={() => { closeChat(); setTab('discover'); setMessage(''); }}>
+          <button
+            type="button"
+            onClick={() => {
+              closeChat();
+              setTab('discover');
+              setMessage('');
+            }}
+          >
             Discover
           </button>
           <button type="button" onClick={openMatches}>
@@ -1604,7 +1761,12 @@ export default function App() {
           </div>
         </div>
 
-        <button className="text-button" type="button" onClick={handleLogout} disabled={loading}>
+        <button
+          className="text-button"
+          type="button"
+          onClick={handleLogout}
+          disabled={loading}
+        >
           Log out
         </button>
       </header>
@@ -1613,9 +1775,13 @@ export default function App() {
         <div className="discover-heading">
           <div>
             <p className="eyebrow">
-              {tab === 'discover' ? 'A NEW CONNECTION AWAITS' : 'WHEN INTEREST IS MUTUAL'}
+              {tab === 'discover'
+                ? 'A NEW CONNECTION AWAITS'
+                : 'WHEN INTEREST IS MUTUAL'}
             </p>
-            <h1 className="section-title">{tab === 'discover' ? 'Discover' : 'Your matches'}</h1>
+            <h1 className="section-title">
+              {tab === 'discover' ? 'Discover' : 'Your matches'}
+            </h1>
             <p className="section-copy">
               {tab === 'discover'
                 ? 'Meet people and see where a conversation leads.'
@@ -1624,22 +1790,38 @@ export default function App() {
           </div>
 
           {tab === 'discover' ? (
-            <button className="outline-button" type="button" onClick={openMyProfile} disabled={loading}>
+            <button
+              className="outline-button"
+              type="button"
+              onClick={openMyProfile}
+              disabled={loading}
+            >
               Edit profile
             </button>
           ) : (
-            <button className="outline-button" type="button" onClick={openMatches} disabled={loading}>
+            <button
+              className="outline-button"
+              type="button"
+              onClick={openMatches}
+              disabled={loading}
+            >
               Refresh
             </button>
           )}
         </div>
 
-        {message && <p className="form-message" role="status" aria-live="polite">{message}</p>}
+        {message && (
+          <p className="form-message" role="status" aria-live="polite">
+            {message}
+          </p>
+        )}
 
         {peopleToShow.length === 0 ? (
           <div className="empty-state">
             <div className="empty-icon">♡</div>
-            <h2>{tab === 'discover' ? "You're among the first" : 'No matches yet'}</h2>
+            <h2>
+              {tab === 'discover' ? "You're among the first" : 'No matches yet'}
+            </h2>
             <p>
               {tab === 'discover'
                 ? 'There are no other member profiles to show yet. Invite people to join ENCOUNTRA and check back soon.'
@@ -1651,7 +1833,9 @@ export default function App() {
               onClick={tab === 'discover' ? refreshAll : () => setTab('discover')}
               disabled={loading}
             >
-              {tab === 'discover' ? (loading ? 'Refreshing…' : 'Refresh members') : 'Explore members'}
+              {tab === 'discover'
+                ? (loading ? 'Refreshing…' : 'Refresh members')
+                : 'Explore members'}
             </button>
           </div>
         ) : (
@@ -1663,19 +1847,41 @@ export default function App() {
                   return (
                     <article className="member-card" key={member.id}>
                       {member.photoUrl ? (
-                        <img className="member-photo" src={member.photoUrl} alt={`${member.display_name || 'Member'} profile`} loading="lazy" />
+                        <img
+                          className="member-photo"
+                          src={member.photoUrl}
+                          alt={`${member.display_name || 'Member'} profile`}
+                          loading="lazy"
+                        />
                       ) : (
-                        <div className="member-photo photo-placeholder" aria-label="No profile photo">E</div>
+                        <div
+                          className="member-photo photo-placeholder"
+                          aria-label="No profile photo"
+                        >
+                          E
+                        </div>
                       )}
 
                       <div className="member-details">
-                        <h2>{member.display_name || 'ENCOUNTRA member'}{member.age ? <span>, {member.age}</span> : null}</h2>
-                        {member.location && <p className="member-location">{member.location}</p>}
-                        {member.bio && <p className="member-bio">{member.bio}</p>}
-                        {member.intent && <span className="intent-chip">{member.intent}</span>}
-                        {Array.isArray(member.interests) && member.interests.length > 0 && (
-                          <p className="interest-list">{member.interests.join(' · ')}</p>
+                        <h2>
+                          {member.display_name || 'ENCOUNTRA member'}
+                          {member.age ? <span>, {member.age}</span> : null}
+                        </h2>
+                        {member.location && (
+                          <p className="member-location">{member.location}</p>
                         )}
+                        {member.bio && (
+                          <p className="member-bio">{member.bio}</p>
+                        )}
+                        {member.intent && (
+                          <span className="intent-chip">{member.intent}</span>
+                        )}
+                        {Array.isArray(member.interests) &&
+                          member.interests.length > 0 && (
+                            <p className="interest-list">
+                              {member.interests.join(' · ')}
+                            </p>
+                          )}
 
                         <button
                           className={`primary-button like-button ${alreadyLiked ? 'liked' : ''}`}
@@ -1683,7 +1889,11 @@ export default function App() {
                           onClick={() => handleLike(member)}
                           disabled={alreadyLiked || Boolean(likingId)}
                         >
-                          {likingId === member.id ? 'Sending…' : alreadyLiked ? '♥ Liked' : '♡ Like'}
+                          {likingId === member.id
+                            ? 'Sending…'
+                            : alreadyLiked
+                              ? '♥ Liked'
+                              : '♡ Like'}
                         </button>
                       </div>
                     </article>
@@ -1695,18 +1905,41 @@ export default function App() {
                   return (
                     <article className="member-card" key={match.id}>
                       {member.photoUrl ? (
-                        <img className="member-photo" src={member.photoUrl} alt={`${member.display_name || 'Match'} profile`} loading="lazy" />
+                        <img
+                          className="member-photo"
+                          src={member.photoUrl}
+                          alt={`${member.display_name || 'Match'} profile`}
+                          loading="lazy"
+                        />
                       ) : (
-                        <div className="member-photo photo-placeholder" aria-label="No profile photo">E</div>
+                        <div
+                          className="member-photo photo-placeholder"
+                          aria-label="No profile photo"
+                        >
+                          E
+                        </div>
                       )}
 
                       <div className="member-details">
-                        <h2>{member.display_name || 'ENCOUNTRA member'}{member.age ? <span>, {member.age}</span> : null}</h2>
-                        {member.location && <p className="member-location">{member.location}</p>}
-                        {member.bio && <p className="member-bio">{member.bio}</p>}
-                        {member.intent && <span className="intent-chip">{member.intent}</span>}
+                        <h2>
+                          {member.display_name || 'ENCOUNTRA member'}
+                          {member.age ? <span>, {member.age}</span> : null}
+                        </h2>
+                        {member.location && (
+                          <p className="member-location">{member.location}</p>
+                        )}
+                        {member.bio && (
+                          <p className="member-bio">{member.bio}</p>
+                        )}
+                        {member.intent && (
+                          <span className="intent-chip">{member.intent}</span>
+                        )}
                         <p className="interest-list">It's a mutual match ♥</p>
-                        <button className="primary-button" type="button" onClick={() => openChat(match)}>
+                        <button
+                          className="primary-button"
+                          type="button"
+                          onClick={() => openChat(match)}
+                        >
                           Message {member.display_name || 'your match'} →
                         </button>
                       </div>
@@ -1722,7 +1955,10 @@ export default function App() {
           className={tab === 'discover' ? 'nav-active' : ''}
           type="button"
           aria-current={tab === 'discover' ? 'page' : undefined}
-          onClick={() => { setTab('discover'); setMessage(''); }}
+          onClick={() => {
+            setTab('discover');
+            setMessage('');
+          }}
         >
           Discover
         </button>
