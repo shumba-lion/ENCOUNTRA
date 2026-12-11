@@ -165,7 +165,6 @@ export default function App() {
         [matchId]: 0
       }));
 
-      // Refresh counts from the database.
       await loadUnreadCounts(userId);
     } catch (error) {
       console.error('Mark messages read error:', error);
@@ -511,7 +510,7 @@ export default function App() {
   }, [user?.id, loadUnreadCounts]);
 
   // --------------------------------------------------
-  // REAL-TIME CHAT
+  // REAL-TIME CHAT WITH READ RECEIPTS
   // --------------------------------------------------
 
   useEffect(() => {
@@ -535,28 +534,40 @@ export default function App() {
       .on(
         'postgres_changes',
         {
-          event: 'INSERT',
+          event: '*',
           schema: 'public',
           table: 'messages',
           filter: `match_id=eq.${matchId}`
         },
         payload => {
           const incoming = payload.new;
+
           if (!incoming?.id) return;
 
-          setChatMessages(current => {
-            if (current.some(item => item.id === incoming.id)) {
-              return current;
+          if (payload.eventType === 'INSERT') {
+            setChatMessages(current => {
+              if (current.some(item => item.id === incoming.id)) {
+                return current;
+              }
+
+              return [...current, incoming].sort(
+                (a, b) => new Date(a.created_at) - new Date(b.created_at)
+              );
+            });
+
+            if (incoming.sender_id !== userId) {
+              markConversationRead(matchId, userId);
             }
+          }
 
-            return [...current, incoming].sort(
-              (a, b) => new Date(a.created_at) - new Date(b.created_at)
+          if (payload.eventType === 'UPDATE') {
+            setChatMessages(current =>
+              current.map(item =>
+                item.id === incoming.id
+                  ? { ...item, ...incoming }
+                  : item
+              )
             );
-          });
-
-          // If someone messages while this chat is open, mark it read.
-          if (incoming.sender_id !== userId) {
-            markConversationRead(matchId, userId);
           }
         }
       )
@@ -574,7 +585,7 @@ export default function App() {
       try {
         const { data, error } = await supabase
           .from('messages')
-          .select('id, match_id, sender_id, content, created_at')
+          .select('id, match_id, sender_id, content, created_at, read_at')
           .eq('match_id', matchId)
           .order('created_at', { ascending: true })
           .limit(200);
@@ -592,6 +603,9 @@ export default function App() {
             (a, b) => new Date(a.created_at) - new Date(b.created_at)
           );
         });
+
+        // Mark messages from the other person as read.
+        await markConversationRead(matchId, userId);
       } catch (error) {
         if (!cancelled) {
           console.error('Chat loading error:', error);
@@ -629,7 +643,6 @@ export default function App() {
     setTab('chats');
     setMessage('');
 
-    // Mark all incoming messages in this conversation as read.
     await markConversationRead(match.id, user?.id);
   }
 
@@ -663,13 +676,14 @@ export default function App() {
           sender_id: user.id,
           content
         })
-        .select('id, match_id, sender_id, content, created_at')
+        .select('id, match_id, sender_id, content, created_at, read_at')
         .single();
 
       if (error) throw error;
 
       setChatMessages(current => {
         if (current.some(item => item.id === data.id)) return current;
+
         return [...current, data].sort(
           (a, b) => new Date(a.created_at) - new Date(b.created_at)
         );
@@ -1440,6 +1454,22 @@ export default function App() {
                     <div className={`chat-bubble ${mine ? 'my-message' : 'their-message'}`}>
                       <p>{item.content}</p>
                       <time>{formatMessageTime(item.created_at)}</time>
+
+                      {mine && item.read_at && (
+                        <small
+                          className="read-receipt"
+                          style={{
+                            display: 'block',
+                            textAlign: 'right',
+                            marginTop: '4px',
+                            fontSize: '11px',
+                            color: '#f3a0c2',
+                            fontWeight: 600
+                          }}
+                        >
+                          Seen
+                        </small>
+                      )}
                     </div>
                   </div>
                 );
