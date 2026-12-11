@@ -45,6 +45,7 @@ export default function App() {
   const [members, setMembers] = useState([]);
   const [likedIds, setLikedIds] = useState([]);
   const [matches, setMatches] = useState([]);
+  const [unreadCounts, setUnreadCounts] = useState({});
 
   const [bio, setBio] = useState('');
   const [location, setLocation] = useState('');
@@ -58,7 +59,6 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [likingId, setLikingId] = useState('');
 
-  // CHAT STATE
   const [activeMatch, setActiveMatch] = useState(null);
   const [chatMessages, setChatMessages] = useState([]);
   const [chatDraft, setChatDraft] = useState('');
@@ -84,11 +84,9 @@ export default function App() {
     setIntent(row?.intent || '');
     setBio(row?.bio || '');
     setLocation(row?.location || '');
-
     setInterests(
       Array.isArray(row?.interests) ? row.interests.join(', ') : ''
     );
-
     setPhoto(null);
     setPhotoPreview('');
     setSavedPhotoUrl('');
@@ -97,9 +95,7 @@ export default function App() {
   const withPhotoUrls = useCallback(async (rows) => {
     return Promise.all(
       (rows || []).map(async (row) => {
-        if (!row.avatar_url) {
-          return { ...row, photoUrl: '' };
-        }
+        if (!row.avatar_url) return { ...row, photoUrl: '' };
 
         try {
           const { data, error } = await supabase.storage
@@ -117,6 +113,64 @@ export default function App() {
       })
     );
   }, []);
+
+  // --------------------------------------------------
+  // UNREAD MESSAGE COUNTS
+  // --------------------------------------------------
+
+  const loadUnreadCounts = useCallback(async (userId) => {
+    if (!userId) {
+      setUnreadCounts({});
+      return;
+    }
+
+    try {
+      const { data, error } = await supabase
+        .from('messages')
+        .select('match_id')
+        .is('read_at', null)
+        .neq('sender_id', userId);
+
+      if (error) throw error;
+
+      if (currentUserIdRef.current !== userId) return;
+
+      const counts = {};
+
+      (data || []).forEach((row) => {
+        if (row.match_id) {
+          counts[row.match_id] = (counts[row.match_id] || 0) + 1;
+        }
+      });
+
+      setUnreadCounts(counts);
+    } catch (error) {
+      console.error('Unread counts error:', error);
+    }
+  }, []);
+
+  const markConversationRead = useCallback(async (matchId, userId) => {
+    if (!matchId || !userId) return;
+
+    try {
+      const { error } = await supabase.rpc(
+        'mark_match_messages_read',
+        { p_match_id: matchId }
+      );
+
+      if (error) throw error;
+
+      setUnreadCounts(current => ({
+        ...current,
+        [matchId]: 0
+      }));
+
+      // Refresh counts from the database.
+      await loadUnreadCounts(userId);
+    } catch (error) {
+      console.error('Mark messages read error:', error);
+    }
+  }, [loadUnreadCounts]);
 
   // --------------------------------------------------
   // DISCOVER
@@ -186,6 +240,7 @@ export default function App() {
   const loadMatches = useCallback(async (userId) => {
     if (!userId) {
       setMatches([]);
+      setUnreadCounts({});
       return;
     }
 
@@ -201,7 +256,10 @@ export default function App() {
       const rows = matchRows || [];
 
       if (!rows.length) {
-        if (currentUserIdRef.current === userId) setMatches([]);
+        if (currentUserIdRef.current === userId) {
+          setMatches([]);
+          setUnreadCounts({});
+        }
         return;
       }
 
@@ -233,6 +291,7 @@ export default function App() {
 
       if (currentUserIdRef.current === userId) {
         setMatches(formatted);
+        await loadUnreadCounts(userId);
       }
     } catch (error) {
       console.error('Matches error:', error);
@@ -241,7 +300,7 @@ export default function App() {
         setMessage(`Could not load matches: ${errorText(error)}`);
       }
     }
-  }, [withPhotoUrls]);
+  }, [withPhotoUrls, loadUnreadCounts]);
 
   const refreshMemberData = useCallback(async (userId) => {
     if (!userId) return;
@@ -369,6 +428,7 @@ export default function App() {
           setMembers([]);
           setLikedIds([]);
           setMatches([]);
+          setUnreadCounts({});
           setActiveMatch(null);
           setChatMessages([]);
           setScreen('auth');
@@ -416,6 +476,41 @@ export default function App() {
   }, [photoPreview]);
 
   // --------------------------------------------------
+  // REAL-TIME UNREAD COUNTS
+  // --------------------------------------------------
+
+  useEffect(() => {
+    if (!user?.id) return;
+
+    const userId = user.id;
+
+    const channel = supabase
+      .channel(`encountra-unread-${userId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'messages'
+        },
+        () => {
+          loadUnreadCounts(userId);
+        }
+      )
+      .subscribe(status => {
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          console.error('Unread notification connection interrupted.');
+        }
+      });
+
+    loadUnreadCounts(userId);
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [user?.id, loadUnreadCounts]);
+
+  // --------------------------------------------------
   // REAL-TIME CHAT
   // --------------------------------------------------
 
@@ -435,7 +530,6 @@ export default function App() {
     setChatLoading(true);
     setChatError('');
 
-    // Subscribe to new messages for this match.
     const channel = supabase
       .channel(`encountra-chat-${matchId}-${userId}`)
       .on(
@@ -448,7 +542,6 @@ export default function App() {
         },
         payload => {
           const incoming = payload.new;
-
           if (!incoming?.id) return;
 
           setChatMessages(current => {
@@ -460,6 +553,11 @@ export default function App() {
               (a, b) => new Date(a.created_at) - new Date(b.created_at)
             );
           });
+
+          // If someone messages while this chat is open, mark it read.
+          if (incoming.sender_id !== userId) {
+            markConversationRead(matchId, userId);
+          }
         }
       )
       .subscribe(status => {
@@ -472,7 +570,6 @@ export default function App() {
 
     chatChannelRef.current = channel;
 
-    // Load previous messages.
     async function fetchMessages() {
       try {
         const { data, error } = await supabase
@@ -516,7 +613,7 @@ export default function App() {
 
       supabase.removeChannel(channel);
     };
-  }, [activeMatch?.id, user?.id]);
+  }, [activeMatch?.id, user?.id, markConversationRead]);
 
   useEffect(() => {
     messageEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -531,6 +628,9 @@ export default function App() {
     setChatMessages([]);
     setTab('chats');
     setMessage('');
+
+    // Mark all incoming messages in this conversation as read.
+    await markConversationRead(match.id, user?.id);
   }
 
   function closeChat() {
@@ -869,6 +969,7 @@ export default function App() {
       setMembers([]);
       setLikedIds([]);
       setMatches([]);
+      setUnreadCounts({});
       setActiveMatch(null);
       setChatMessages([]);
       setScreen('auth');
@@ -911,6 +1012,38 @@ export default function App() {
     setTab('chats');
     setMessage('');
     await loadMatches(user.id);
+  }
+
+  const totalUnread = Object.values(unreadCounts).reduce(
+    (total, count) => total + (Number(count) || 0),
+    0
+  );
+
+  function UnreadBadge({ count }) {
+    if (!count) return null;
+
+    return (
+      <span
+        className="unread-badge"
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          minWidth: '20px',
+          height: '20px',
+          padding: '0 6px',
+          marginLeft: '7px',
+          borderRadius: '20px',
+          background: '#e85d91',
+          color: '#fff',
+          fontSize: '11px',
+          fontWeight: 700,
+          lineHeight: 1
+        }}
+      >
+        {count > 99 ? '99+' : count}
+      </span>
+    );
   }
 
   // --------------------------------------------------
@@ -1371,28 +1504,34 @@ export default function App() {
               </div>
             ) : (
               <div className="chat-inbox">
-                {matches.map(match => (
-                  <button
-                    type="button"
-                    className="chat-inbox-item"
-                    key={match.id}
-                    onClick={() => openChat(match)}
-                  >
-                    {match.member.photoUrl ? (
-                      <img src={match.member.photoUrl} alt="" />
-                    ) : (
-                      <div className="chat-avatar-placeholder">E</div>
-                    )}
+                {matches.map(match => {
+                  const unread = unreadCounts[match.id] || 0;
 
-                    <span className="chat-inbox-copy">
-                      <strong>{match.member.display_name || 'ENCOUNTRA member'}</strong>
-                      <small>{match.member.location || 'Your match'}</small>
-                      <span>Open conversation</span>
-                    </span>
+                  return (
+                    <button
+                      type="button"
+                      className="chat-inbox-item"
+                      key={match.id}
+                      onClick={() => openChat(match)}
+                    >
+                      {match.member.photoUrl ? (
+                        <img src={match.member.photoUrl} alt="" />
+                      ) : (
+                        <div className="chat-avatar-placeholder">E</div>
+                      )}
 
-                    <span className="chat-inbox-arrow">›</span>
-                  </button>
-                ))}
+                      <span className="chat-inbox-copy">
+                        <strong>{match.member.display_name || 'ENCOUNTRA member'}</strong>
+                        <small>{match.member.location || 'Your match'}</small>
+                        <span>Open conversation</span>
+                      </span>
+
+                      {unread > 0 && <UnreadBadge count={unread} />}
+
+                      <span className="chat-inbox-arrow">›</span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </section>
@@ -1406,7 +1545,7 @@ export default function App() {
             Matches{matches.length ? ` (${matches.length})` : ''}
           </button>
           <button type="button" className="nav-active" aria-current="page">
-            Chats
+            Chats<UnreadBadge count={totalUnread} />
           </button>
           <button type="button" onClick={openMyProfile} disabled={loading}>
             Profile
@@ -1568,7 +1707,7 @@ export default function App() {
         </button>
 
         <button type="button" onClick={openChats}>
-          Chats
+          Chats<UnreadBadge count={totalUnread} />
         </button>
 
         <button type="button" onClick={openMyProfile} disabled={loading}>
